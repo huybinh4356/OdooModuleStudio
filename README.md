@@ -1,6 +1,6 @@
 # Odoo Module Studio
 
-Công cụ thiết kế, sinh code, kiểm tra xung đột và triển khai module **Odoo (16.0 / 18.0)** với giao diện theo chuẩn màu **Odoo (`#714B67` / `#017E84`)**, chạy nền không cần giữ cửa sổ terminal, có auto-backup 2 tầng, 8 mẫu module dựng sẵn và hỗ trợ từ view cơ bản tới **OWL Analytics Dashboard (Chart.js v4)**.
+Công cụ thiết kế, sinh code, kiểm tra xung đột và triển khai module **Odoo 18.0** (đã kiểm thử thực tế; **Odoo 16.0 đang tạm khóa** vì chưa kiểm thử trên container thực tế) với giao diện theo chuẩn màu **Odoo (`#714B67` / `#017E84`)**, chạy nền không cần giữ cửa sổ terminal, có auto-backup 2 tầng, 8 mẫu module dựng sẵn và **OWL Analytics Dashboard (Chart.js v4)**.
 
 ## Chạy nền ổn định (không sợ tắt nhầm terminal)
 - **Mở ứng dụng (chạy nền)**: bấm đúp **`Start_Background.bat`** (dùng `pythonw.exe`, tự ghi log vào `server.log`, lưu PID vào `server.pid`). Nếu server đã chạy sẵn thì tự mở lại trình duyệt tới phiên cũ.
@@ -30,13 +30,13 @@ Công cụ thiết kế, sinh code, kiểm tra xung đột và triển khai modu
   - **List & Search**: tổng cột (`sum`/`avg`), ẩn/hiện cột (`optional="show|hide"`), widget (`progressbar`, `remaining_days`, `priority`, `handle`, `phone`, `email`, `url`, `boolean_toggle`, `badge`, `many2many_tags`, `monetary`), bộ lọc ngày (`<filter date="..."/>`).
   - **Milestones**: `<calendar>` (`date_stop`, `color`, `mode`), `<kanban>` (`default_group_by` + `<progressbar>`), `<activity>` (khi bật `enable_chatter`).
 - **Tier 2 — Tự động hóa & Thống kê**:
-  - **Scheduled Actions (`ir.cron`)**: `mark_overdue` hoặc Python `custom` (tự bỏ `numbercall` trên Odoo 18.0 và giữ `-1` trên Odoo 16.0).
+  - **Scheduled Actions (`ir.cron`)**: `mark_overdue` hoặc Python `custom` (Odoo 18.0 không dùng `numbercall`).
   - **Smart Buttons (`oe_button_box`)**: tự sinh `*_count`, `_compute_*_count`, `action_open_*` (có nút *Tự lấy từ One2many*).
   - **Report Filter Wizard (`TransientModel`)**: lọc theo `date_from`/`date_to` + `Many2one` và mở thẳng Pivot/Graph/List/Form.
 - **Tier 3 — OWL Analytics Dashboard (`Chart.js v4`)**:
   - Hỗ trợ **11 kiểu biểu đồ**: `bar`, `horizontal_bar`, `stacked_bar`, `line`, `area`, `pie`, `doughnut`, `polarArea`, `radar`, `scatter`, `mixed` (Cột + Đường 2 trục Y).
   - KPI cards (`count`/`sum`/`avg` kèm drill-down), chuyển đổi trực tiếp 8 kiểu biểu đồ đơn, bộ lọc Từ ngày → Đến ngày, và thanh **Timeline** lộ trình mốc tiến độ.
-  - Tận dụng sẵn Chart.js v4 trong Odoo (`web.chartjs_lib` ở 18.0, `loadJS` ở 16.0), không cần cài thư viện ngoài.
+  - Tận dụng sẵn Chart.js v4 trong Odoo 18.0 (`web.chartjs_lib`), không cần cài thư viện ngoài.
 - **Phân quyền 4 lớp (`security/security.xml` + `ir.model.access.csv`)**: 4 chế độ (`basic`, `roles`, `roles_3tier`, `custom`), ma trận ACL R/W/C/D theo Model × Vai trò, Record Rules (`own_only`, `read_all_write_own`, `multi_company`, custom `ir.rule`), và giới hạn `groups` cho menu / nút / field.
 - **Kiểm soát lỗi & Dọn module cũ**:
   - Banner Preflight trực tiếp (kiểm tra lỗi kiểu dữ liệu, widget lệch kiểu `OwlError`, trùng `unique`, tiền tố model trần, xung đột bảng/dữ liệu trên DB Odoo thật).
@@ -57,6 +57,12 @@ Công cụ thiết kế, sinh code, kiểm tra xung đột và triển khai modu
 ```bash
 python test_generator.py
 ```
+
+## Hạn chế hiện tại (Known Limitations)
+- **Odoo 16.0 tạm khóa**: chỉ hỗ trợ và đã kiểm thử thực tế trên **Odoo 18.0**; chọn/nạp `16.0` sẽ bị chặn ở `validate_spec()` và tự chuyển sang `18.0` trên UI vì chưa có container `odoo:16.0` để xác minh.
+- **Hiệu năng UI khi module rất lớn**: tầng sinh code (`generator.py`) xử lý 40 model × 20 field trong ~68 ms, nhưng giao diện web (`index.html`) dựng lại toàn bộ DOM mỗi lần thêm/xóa field — nên giữ mỗi module gọn (thường 2–10 model) để thao tác mượt.
+- **Chế độ LAN (`Start_LAN.bat`)**: đã bảo vệ bằng token (`?token=...`) và kiểm tra CSRF `Origin`, nhưng vẫn chạy HTTP thường (chưa HTTPS) — không nên dùng trên Wi-Fi công cộng không tin cậy.
+- **Bản `.exe`**: không đẩy kèm trong repo (`dist/` nằm trong `.gitignore`); tự build bằng `build_exe.bat`.
 
 ## Tự dò `addons/`, Kho riêng (Vault) & Đóng gói đa thiết bị
 - Tự động dò bind-mount Docker (kể cả đường dẫn WSL2 `/run/desktop/mnt/host/c/...` trên Windows).

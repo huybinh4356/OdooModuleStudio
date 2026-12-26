@@ -10,6 +10,10 @@ import time
 import zipfile
 
 _DEPLOY_LOCK = threading.Lock()
+_CACHE_TTL_SEC = 15.0
+_DOCKER_STATUS_CACHE: dict = {"ts": 0.0, "data": None}
+_PG_USER_CACHE: dict[str, str] = {}
+_PREFLIGHT_DB_CACHE: dict[tuple[str, str], dict] = {}
 SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 WEB_PORT_RE = re.compile(r"(?:0\.0\.0\.0|127\.0\.0\.1|\[::\]|::):(\d+)->8069/tcp")
 WSL_MOUNT_RE = re.compile(r"^/run/desktop/mnt/host/([a-zA-Z])(?:/(.*))?$")
@@ -50,10 +54,19 @@ def _parse_web_url(ports_str: str) -> str:
     return ""
 
 
-def get_docker_status() -> dict:
+def _invalidate_docker_caches() -> None:
+    _DOCKER_STATUS_CACHE["ts"] = 0.0
+    _DOCKER_STATUS_CACHE["data"] = None
+    _PREFLIGHT_DB_CACHE.clear()
+
+
+def get_docker_status(force_refresh: bool = False) -> dict:
+    now = time.monotonic()
+    if (not force_refresh) and _DOCKER_STATUS_CACHE["data"] is not None and (now - _DOCKER_STATUS_CACHE["ts"]) < _CACHE_TTL_SEC:
+        return dict(_DOCKER_STATUS_CACHE["data"])
     rc, info_out = _run(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=5)
     if rc != 0:
-        return {
+        res = {
             "docker_running": False,
             "error": info_out or "Docker Desktop chưa chạy.",
             "odoo_containers": [],
@@ -61,6 +74,9 @@ def get_docker_status() -> dict:
             "default_odoo_container": "",
             "default_db_container": "",
         }
+        _DOCKER_STATUS_CACHE["ts"] = now
+        _DOCKER_STATUS_CACHE["data"] = res
+        return dict(res)
 
     p_rc, ps_out = _run(
         ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"],
@@ -105,7 +121,7 @@ def get_docker_status() -> dict:
     if not default_db and db_containers:
         default_db = db_containers[0]["name"]
 
-    return {
+    res = {
         "docker_running": True,
         "server_version": info_out,
         "odoo_containers": odoo_containers,
@@ -113,6 +129,9 @@ def get_docker_status() -> dict:
         "default_odoo_container": default_odoo,
         "default_db_container": default_db,
     }
+    _DOCKER_STATUS_CACHE["ts"] = now
+    _DOCKER_STATUS_CACHE["data"] = res
+    return dict(res)
 
 
 def inspect_container_env(container_name: str) -> dict[str, str]:
@@ -237,6 +256,7 @@ def deploy_module_to_odoo(
             time.sleep(backoffs[attempt])
 
         r_rc, r_out = _run(["docker", "restart", container_name], timeout=25)
+        _invalidate_docker_caches()
         if r_rc != 0:
             return False, f"Đã {mode} module nhưng lỗi restart '{container_name}':\n{r_out}"
         return (
@@ -460,14 +480,16 @@ def _sql_lit(val: str) -> str:
     return "'" + str(val or "").replace("'", "''") + "'"
 
 
-def _resolve_containers(odoo_container: str = "", db_container: str = "") -> tuple[dict, str, str]:
-    status = get_docker_status()
+def _resolve_containers(odoo_container: str = "", db_container: str = "", force_refresh: bool = False) -> tuple[dict, str, str]:
+    status = get_docker_status(force_refresh=force_refresh)
     o_c = (odoo_container or "").strip() or status.get("default_odoo_container", "")
     d_c = (db_container or "").strip() or status.get("default_db_container", "")
     return status, o_c, d_c
 
 
 def _resolve_pg_user(db_container: str) -> str:
+    if db_container in _PG_USER_CACHE:
+        return _PG_USER_CACHE[db_container]
     env = inspect_container_env(db_container)
     pg_user = env.get("POSTGRES_USER") or ""
     seen = set()
@@ -480,6 +502,7 @@ def _resolve_pg_user(db_container: str) -> str:
             timeout=5,
         )
         if rc == 0:
+            _PG_USER_CACHE[db_container] = user
             return user
     return pg_user or "odoo"
 
@@ -602,6 +625,7 @@ def preflight_check_odoo_db(
     db_name: str = "",
     db_container: str = "",
     odoo_container: str = "",
+    force_refresh: bool = False,
 ) -> dict:
     from generator import VALID_TECH_NAME_RE, analyze_spec_warnings, validate_spec
 
@@ -634,7 +658,7 @@ def preflight_check_odoo_db(
                     "suggestion": "",
                 })
 
-    status, _, d_c = _resolve_containers(odoo_container, db_container)
+    status, _, d_c = _resolve_containers(odoo_container, db_container, force_refresh=force_refresh)
     resolved_db = (db_name or "").strip()
     db_checked = False
 
@@ -643,48 +667,60 @@ def preflight_check_odoo_db(
             dbs = list_odoo_databases(d_c)
             resolved_db = dbs[0] if dbs else ""
         if resolved_db:
-            ok_ping, _ = _run_psql(d_c, resolved_db, "SELECT 1;", timeout=5)
-            if ok_ping:
+            cache_key = (d_c, resolved_db)
+            now = time.monotonic()
+            cached = _PREFLIGHT_DB_CACHE.get(cache_key)
+            if cached and (not force_refresh) and (now - cached["ts"]) < _CACHE_TTL_SEC:
                 db_checked = True
-                if tech_name:
-                    m_ok, m_out = _run_psql(
-                        d_c,
-                        resolved_db,
-                        f"SELECT state FROM ir_module_module WHERE name = {_sql_lit(tech_name)} LIMIT 1;",
-                    )
-                    if m_ok and m_out.strip() == "installed":
-                        warnings.append({
-                            "level": "warning",
-                            "code": "MODULE_ALREADY_INSTALLED",
-                            "model": "",
-                            "field": "",
-                            "message": f"Module '{tech_name}' đang cài sẵn trong DB '{resolved_db}' — nên dùng chế độ Nâng cấp (-u).",
-                            "suggestion": "upgrade",
-                        })
-
-                ir_model_owners: dict[str, str] = {}
-                o_ok, o_out = _run_psql(
-                    d_c,
-                    resolved_db,
-                    "SELECT m.model, d.module FROM ir_model m "
+                module_states: dict[str, str] = cached["module_states"]
+                ir_model_owners: dict[str, str] = cached["ir_model_owners"]
+                pg_tables: set[str] = cached["pg_tables"]
+            else:
+                meta_sql = (
+                    "SELECT 'M' AS tag, name AS col1, state AS col2 FROM ir_module_module "
+                    "UNION ALL "
+                    "SELECT 'O' AS tag, m.model AS col1, d.module AS col2 FROM ir_model m "
                     "JOIN ir_model_data d ON d.res_id = m.id AND d.model = 'ir.model' "
-                    "ORDER BY m.model;",
+                    "UNION ALL "
+                    "SELECT 'T' AS tag, table_name AS col1, '' AS col2 FROM information_schema.tables "
+                    "WHERE table_schema = 'public' AND table_type = 'BASE TABLE';"
                 )
-                if o_ok and o_out:
-                    for line in o_out.splitlines():
-                        parts = line.split("|", 1)
-                        if len(parts) == 2 and parts[0].strip():
-                            ir_model_owners.setdefault(parts[0].strip(), parts[1].strip())
+                ok_meta, meta_out = _run_psql(d_c, resolved_db, meta_sql, timeout=8)
+                if ok_meta:
+                    db_checked = True
+                    module_states = {}
+                    ir_model_owners = {}
+                    pg_tables = set()
+                    for line in meta_out.splitlines():
+                        parts = line.split("|", 2)
+                        if len(parts) < 2:
+                            continue
+                        tag = parts[0].strip()
+                        c1 = parts[1].strip()
+                        c2 = parts[2].strip() if len(parts) > 2 else ""
+                        if tag == "M" and c1:
+                            module_states[c1] = c2
+                        elif tag == "O" and c1:
+                            ir_model_owners.setdefault(c1, c2)
+                        elif tag == "T" and c1:
+                            pg_tables.add(c1)
+                    _PREFLIGHT_DB_CACHE[cache_key] = {
+                        "ts": now,
+                        "module_states": module_states,
+                        "ir_model_owners": ir_model_owners,
+                        "pg_tables": pg_tables,
+                    }
 
-                pg_tables: set[str] = set()
-                t_ok, t_out = _run_psql(
-                    d_c,
-                    resolved_db,
-                    "SELECT table_name FROM information_schema.tables "
-                    "WHERE table_schema = 'public' AND table_type = 'BASE TABLE';",
-                )
-                if t_ok and t_out:
-                    pg_tables = {line.strip() for line in t_out.splitlines() if line.strip()}
+            if db_checked:
+                if tech_name and module_states.get(tech_name) == "installed":
+                    warnings.append({
+                        "level": "warning",
+                        "code": "MODULE_ALREADY_INSTALLED",
+                        "model": "",
+                        "field": "",
+                        "message": f"Module '{tech_name}' đang cài sẵn trong DB '{resolved_db}' — nên dùng chế độ Nâng cấp (-u).",
+                        "suggestion": "upgrade",
+                    })
 
                 prefix_ok = bool(tech_name and VALID_TECH_NAME_RE.match(tech_name))
                 for m in spec.get("models") or []:
@@ -1018,6 +1054,8 @@ def clean_old_modules(
             restarted = r_rc == 0
             if not restarted:
                 warnings.append(f"Đã dọn DB nhưng lỗi restart '{o_c}': {r_out}")
+        if uninstalled_db or removed_db_records or dropped_tables:
+            _invalidate_docker_caches()
 
     summary_parts = []
     if removed_disk:

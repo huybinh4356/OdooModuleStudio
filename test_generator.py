@@ -32,23 +32,29 @@ class TestGenerator(unittest.TestCase):
         spec["version"] = version
         return spec
 
-    def test_odoo18_and_odoo16_generation(self):
-        for target, list_tag, kanban_tpl in [("18.0", "<list", 't-name="card"'), ("16.0", "<tree", 't-name="kanban-box"')]:
-            spec = self._base_spec(odoo_target=target, version=f"{target}.0.1")
-            spec["models"][0]["enable_kanban"] = True
-            files = generator.generate_module_files(spec)
-            self.assertIn("static/description/icon.png", files)
-            self.assertTrue(files["static/description/icon.png"].startswith(b"\x89PNG"))
-            phong_xml = files["views/phong_views.xml"].decode("utf-8")
-            self.assertIn(list_tag, phong_xml)
-            self.assertIn(kanban_tpl, phong_xml)
-            manifest = ast.literal_eval(files["__manifest__.py"].decode("utf-8"))
-            self.assertEqual(manifest["version"], f"{target}.0.1")
-            for k, v in files.items():
-                if k.endswith(".py"):
-                    ast.parse(v.decode("utf-8"))
-                elif k.endswith(".xml"):
-                    ET.fromstring(v.decode("utf-8"))
+    def test_odoo18_generation_and_odoo16_locked(self):
+        spec = self._base_spec(odoo_target="18.0", version="18.0.0.1")
+        spec["models"][0]["enable_kanban"] = True
+        files = generator.generate_module_files(spec)
+        self.assertIn("static/description/icon.png", files)
+        self.assertTrue(files["static/description/icon.png"].startswith(b"\x89PNG"))
+        phong_xml = files["views/phong_views.xml"].decode("utf-8")
+        self.assertIn("<list", phong_xml)
+        self.assertIn('t-name="card"', phong_xml)
+        manifest = ast.literal_eval(files["__manifest__.py"].decode("utf-8"))
+        self.assertEqual(manifest["version"], "18.0.0.1")
+        for k, v in files.items():
+            if k.endswith(".py"):
+                ast.parse(v.decode("utf-8"))
+            elif k.endswith(".xml"):
+                ET.fromstring(v.decode("utf-8"))
+
+        # Odoo 16.0 is explicitly locked until verified on a real odoo:16.0 container
+        spec16 = self._base_spec(odoo_target="16.0", version="16.0.0.1")
+        errs16 = generator.validate_spec(spec16)
+        self.assertTrue(any("tạm khóa" in e and "16.0" in e for e in errs16), errs16)
+        with self.assertRaises(ValueError):
+            generator.generate_module_files(spec16)
 
     def test_version_normalization_and_rejection(self):
         self.assertEqual(generator.normalize_version("16.0.0.1", "18.0"), ("18.0.0.1", None))
@@ -96,7 +102,7 @@ class TestGenerator(unittest.TestCase):
         self.assertIn("self.b_id = False", onchange_a)
         self.assertIn("self.c_id = False", onchange_a)
 
-    def test_odoo16_attrs_on_dependent_field(self):
+    def test_odoo16_attrs_blocked_by_lock(self):
         spec = {
             "technical_name": "cascade16",
             "display_name": "Cascade 16",
@@ -115,10 +121,8 @@ class TestGenerator(unittest.TestCase):
                 }
             ],
         }
-        files = generator.generate_module_files(spec)
-        xml = files["views/loc16_views.xml"].decode("utf-8")
-        self.assertIn('attrs="{\'invisible\': [(\'a_id\', \'=\', False)]}"', xml)
-        self.assertIn('domain="[(\'a_id\', \'=\', a_id)]"', xml)
+        errs = generator.validate_spec(spec)
+        self.assertTrue(any("tạm khóa" in e and "16.0" in e for e in errs), errs)
 
     def test_strict_validation_catches_all_errors(self):
         spec = {
@@ -275,7 +279,7 @@ class TestGenerator(unittest.TestCase):
         self.assertIn("security/ir.model.access.csv", files)
 
     def test_chatter_sequence_constraints_monetary_views_roles_report(self):
-        for target, chatter_snip in [("18.0", "<chatter/>"), ("16.0", "oe_chatter")]:
+        for target, chatter_snip in [("18.0", "<chatter/>")]:
             spec = {
                 "technical_name": "erp_full",
                 "display_name": "ERP Full",
@@ -906,14 +910,14 @@ class TestPreventionAndCleaner(unittest.TestCase):
 
         def make_fake_psql(owners_out: str, state_out: str):
             def _fake(db_container, db_name, sql, timeout=12):
-                if sql == "SELECT 1;":
-                    return True, "1"
-                if "FROM ir_module_module" in sql:
-                    return True, state_out
-                if "JOIN ir_model_data" in sql:
-                    return True, owners_out
-                if "FROM information_schema.tables" in sql:
-                    return True, "studio_demo_department"
+                if "UNION ALL" in sql:
+                    lines = ["T|studio_demo_department|"]
+                    if state_out:
+                        lines.append(f"M|studio_demo|{state_out}")
+                    if owners_out:
+                        o_model, o_mod = owners_out.split("|", 1)
+                        lines.append(f"O|{o_model}|{o_mod}")
+                    return True, "\n".join(lines)
                 if "SELECT COUNT(*)" in sql:
                     return True, "1"
                 if "FROM information_schema.columns" in sql:
@@ -923,15 +927,16 @@ class TestPreventionAndCleaner(unittest.TestCase):
                 return True, ""
             return _fake
 
+        docker_ops._invalidate_docker_caches()
         with mock.patch.object(docker_ops, "_resolve_containers", return_value=({"docker_running": True}, "odoo18-app", "odoo18-db")):
             with mock.patch.object(docker_ops, "_run_psql", side_effect=make_fake_psql("studio_demo.department|studio_demo", "installed")):
-                own_res = docker_ops.preflight_check_odoo_db(spec, "", db_name="odoo18_demo")
+                own_res = docker_ops.preflight_check_odoo_db(spec, "", db_name="odoo18_demo", force_refresh=True)
             self.assertTrue(own_res["ok"], own_res)
             self.assertEqual(own_res["errors"], [])
             self.assertIn("MODULE_ALREADY_INSTALLED", {w["code"] for w in own_res["warnings"]})
 
             with mock.patch.object(docker_ops, "_run_psql", side_effect=make_fake_psql("", "")):
-                orphan_res = docker_ops.preflight_check_odoo_db(spec, "", db_name="odoo18_demo")
+                orphan_res = docker_ops.preflight_check_odoo_db(spec, "", db_name="odoo18_demo", force_refresh=True)
             self.assertFalse(orphan_res["ok"], orphan_res)
             self.assertIn("DB_UNIQUE_CONFLICT", {e["code"] for e in orphan_res["errors"]})
             self.assertIn("ORPHAN_PG_TABLE", {w["code"] for w in orphan_res["warnings"]})
@@ -1218,18 +1223,17 @@ class TestPreventionAndCleaner(unittest.TestCase):
         idx_emp = manifest.index("data/topod_emp_demo.xml")
         self.assertLess(idx_dept, idx_emp)
 
-    def test_all_presets_generate_cleanly_for_odoo18_and_odoo16(self):
+    def test_all_presets_generate_cleanly_for_odoo18(self):
         self.assertEqual(len(presets.PRESET_CATALOG), 8)
         for item in presets.PRESET_CATALOG:
-            for target in ("18.0", "16.0"):
-                spec = presets.get_preset(item["key"])
-                spec["odoo_target"] = target
-                spec["version"] = f"{target}.1.0.0"
-                self.assertEqual(generator.validate_spec(spec), [], f"{item['key']} ({target})")
-                if item["key"] != "kiemtra2":
-                    self.assertEqual(generator.analyze_spec_warnings(spec), [], f"{item['key']} ({target})")
-                files = generator.generate_module_files(spec)
-                self.assertIn("__manifest__.py", files, f"{item['key']} ({target})")
+            spec = presets.get_preset(item["key"])
+            spec["odoo_target"] = "18.0"
+            spec["version"] = "18.0.1.0.0"
+            self.assertEqual(generator.validate_spec(spec), [], f"{item['key']} (18.0)")
+            if item["key"] != "kiemtra2":
+                self.assertEqual(generator.analyze_spec_warnings(spec), [], f"{item['key']} (18.0)")
+            files = generator.generate_module_files(spec)
+            self.assertIn("__manifest__.py", files, f"{item['key']} (18.0)")
 
     def test_security_roles_3tier_and_custom_acl_matrix(self):
         spec = {
@@ -1375,8 +1379,8 @@ class TestPreventionAndCleaner(unittest.TestCase):
 
 
 class TestTier1Tier2AndLogo(unittest.TestCase):
-    def test_project_milestone_preset_odoo18_and_odoo16(self):
-        for target in ("18.0", "16.0"):
+    def test_project_milestone_preset_odoo18(self):
+        for target in ("18.0",):
             spec = presets.get_preset("project_milestone")
             spec["odoo_target"] = target
             spec["version"] = f"{target}.1.0.0"
@@ -1503,8 +1507,8 @@ class TestTier1Tier2AndLogo(unittest.TestCase):
 
 
 class TestTier3Dashboard(unittest.TestCase):
-    def test_project_milestone_dashboard_odoo18_and_16(self):
-        for target in ("18.0", "16.0"):
+    def test_project_milestone_dashboard_odoo18(self):
+        for target in ("18.0",):
             spec = presets.get_preset("project_milestone")
             spec["odoo_target"] = target
             spec["version"] = f"{target}.1.0.0"
@@ -1658,28 +1662,47 @@ class TestTier3Dashboard(unittest.TestCase):
         for ct in generator.VALID_DASHBOARD_CHART_TYPES:
             self.assertIn(f'"{ct}"', html, ct)
 
-    def test_dashboard_js_has_chart_v2_adapter_for_odoo16_and_18(self):
+    def test_dashboard_js_has_chart_v2_adapter_for_odoo18(self):
         import shutil
 
         node_bin = shutil.which("node")
-        for target in ("18.0", "16.0"):
-            spec = presets.get_preset("project_milestone")
-            spec["odoo_target"] = target
-            spec["version"] = f"{target}.1.0.0"
-            files = generator.generate_module_files(spec)
-            djs = files["static/src/dashboard/dashboard.js"].decode("utf-8")
-            self.assertIn("adaptConfigForChartV2(ChartLib, config)", djs)
-            self.assertIn('config.type = "horizontalBar"', djs)
-            self.assertIn("outOpts.cutoutPercentage", djs)
-            if node_bin:
-                with tempfile.NamedTemporaryFile(mode="w", suffix=".mjs", encoding="utf-8", delete=False) as tf:
-                    tf.write(djs)
-                    tmp_path = tf.name
-                try:
-                    p = subprocess.run([node_bin, "--check", tmp_path], capture_output=True, text=True)
-                    self.assertEqual(p.returncode, 0, f"{target}: {p.stderr}")
-                finally:
-                    os.remove(tmp_path)
+        spec = presets.get_preset("project_milestone")
+        spec["odoo_target"] = "18.0"
+        spec["version"] = "18.0.1.0.0"
+        files = generator.generate_module_files(spec)
+        djs = files["static/src/dashboard/dashboard.js"].decode("utf-8")
+        self.assertIn("adaptConfigForChartV2(ChartLib, config)", djs)
+        self.assertIn('config.type = "horizontalBar"', djs)
+        self.assertIn("outOpts.cutoutPercentage", djs)
+        if node_bin:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".mjs", encoding="utf-8", delete=False) as tf:
+                tf.write(djs)
+                tmp_path = tf.name
+            try:
+                p = subprocess.run([node_bin, "--check", tmp_path], capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+            finally:
+                os.remove(tmp_path)
+
+    def test_preflight_db_cache_reuses_single_query_until_invalidated(self):
+        spec = presets.get_preset("demo_clean")
+        calls = []
+
+        def fake_psql(db_container, db_name, sql, timeout=12):
+            calls.append(sql)
+            return True, "M|base|installed\nT|res_partner|"
+
+        docker_ops._invalidate_docker_caches()
+        with mock.patch.object(docker_ops, "_resolve_containers", return_value=({"docker_running": True}, "odoo18-app", "odoo18-db")), \
+             mock.patch.object(docker_ops, "_run_psql", side_effect=fake_psql):
+            docker_ops.preflight_check_odoo_db(spec, "", db_name="odoo18_demo")
+            docker_ops.preflight_check_odoo_db(spec, "", db_name="odoo18_demo")
+            self.assertEqual(len(calls), 1, calls)
+            docker_ops.preflight_check_odoo_db(spec, "", db_name="odoo18_demo", force_refresh=True)
+            self.assertEqual(len(calls), 2, calls)
+            docker_ops._invalidate_docker_caches()
+            docker_ops.preflight_check_odoo_db(spec, "", db_name="odoo18_demo")
+            self.assertEqual(len(calls), 3, calls)
 
 
 class TestHardeningAuditFixes(unittest.TestCase):

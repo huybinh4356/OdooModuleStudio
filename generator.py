@@ -287,6 +287,11 @@ def validate_spec(spec: dict) -> list[str]:
         )
 
     odoo_target = (spec.get("odoo_target") or "18.0").strip()
+    if odoo_target != "18.0":
+        errors.append(
+            f"Odoo {odoo_target} hiện đang tạm khóa vì chưa được kiểm thử thực tế trên container odoo:{odoo_target}. "
+            "Vui lòng chọn phiên bản Odoo 18.0."
+        )
     _, ver_err = normalize_version(spec.get("version") or "", odoo_target)
     if ver_err:
         errors.append(ver_err)

@@ -696,8 +696,8 @@
           <div>
             <label>Phiên bản Odoo</label>
             <select id="odoo_target" onchange="syncVersionWithTarget(); scheduleBackup();">
-              <option value="18.0" selected>Odoo 18.0 (&lt;list&gt;, &lt;chatter/&gt;)</option>
-              <option value="16.0">Odoo 16.0 (&lt;tree&gt;, oe_chatter)</option>
+              <option value="18.0" selected>Odoo 18.0 (Đã kiểm thử thực tế)</option>
+              <option value="16.0" disabled>Odoo 16.0 (Tạm khóa — chưa kiểm thử thực tế)</option>
             </select>
           </div>
         </div>
@@ -1430,7 +1430,7 @@
 
     function schedulePreflight() {
       clearTimeout(preflightTimer);
-      preflightTimer = setTimeout(() => { runPreflightCheck(); }, 650);
+      preflightTimer = setTimeout(() => { runPreflightCheck(false); }, 1000);
     }
 
     function _renderPreflightBanner(data) {
@@ -1441,7 +1441,7 @@
       if (!errors.length && !warnings.length) {
         banner.className = "preflight-banner ok";
         const dbTxt = data.db_checked ? `DB: ${escapeHtml(data.db_name || "")}` : "chưa kết nối Odoo DB";
-        banner.innerHTML = `<span>✓ Không phát hiện lỗi hay xung đột (${dbTxt}).</span><button type="button" class="btn btn-light btn-sm" onclick="runPreflightCheck()">Kiểm tra lại</button>`;
+        banner.innerHTML = `<span>✓ Không phát hiện lỗi hay xung đột (${dbTxt}).</span><button type="button" class="btn btn-light btn-sm" onclick="runPreflightCheck(true)">Kiểm tra lại</button>`;
         return;
       }
       const allItems = [...errors, ...warnings];
@@ -1460,7 +1460,7 @@
             ${hasAutoFixableField ? `<button type="button" class="btn btn-accent btn-sm" onclick="autoFixFieldIssues()">Tự sửa SĐT → Char &amp; bỏ widget sai</button>` : ""}
             ${hasPrefixable ? `<button type="button" class="btn btn-primary btn-sm" onclick="autoPrefixBareModels()">Tự gắn tiền tố ${escapeHtml(tech)}.</button>` : ""}
             ${hasDbConflict ? `<button type="button" class="btn btn-danger btn-sm" onclick="clickTabByName('docker'); loadCustomCleanState();">Mở Dọn module cũ</button>` : ""}
-            <button type="button" class="btn btn-light btn-sm" onclick="runPreflightCheck()">Kiểm tra lại</button>
+            <button type="button" class="btn btn-light btn-sm" onclick="runPreflightCheck(true)">Kiểm tra lại</button>
           </div>
         </div>
         <ul class="preflight-list">${listHtml}</ul>
@@ -1492,7 +1492,7 @@
       showStatus("Đã tự động sửa:\n- " + fixed.join("\n- "));
     }
 
-    async function runPreflightCheck() {
+    async function runPreflightCheck(forceRefresh = false) {
       try {
         const res = await fetch("/api/preflight", {
           method: "POST",
@@ -1502,6 +1502,7 @@
             db_name: document.getElementById("deploy_db")?.value.trim() || "",
             db_container: document.getElementById("deploy_db_container")?.value || "",
             odoo_container: document.getElementById("deploy_container")?.value || "",
+            force_refresh: !!forceRefresh,
           }),
         });
         const data = await res.json();
@@ -2984,6 +2985,11 @@
       ids.forEach(id => {
         if (spec[id] !== undefined) document.getElementById(id).value = spec[id];
       });
+      if (spec.odoo_target && spec.odoo_target !== "18.0") {
+        document.getElementById("odoo_target").value = "18.0";
+        syncVersionWithTarget();
+        showStatus("Đã chuyển mục tiêu từ Odoo " + spec.odoo_target + " (đang tạm khóa) sang Odoo 18.0.");
+      }
       if (spec.technical_name) document.getElementById("deploy_module").value = spec.technical_name;
       if (spec.overwrite !== undefined) document.getElementById("overwrite").checked = !!spec.overwrite;
       document.getElementById("application").checked = spec.application !== false;
@@ -3177,7 +3183,7 @@
     }
 
     async function generateAndDeployOdoo() {
-      const pf = await runPreflightCheck();
+      const pf = await runPreflightCheck(true);
       if (pf && !pf.ok) {
         const msg = (pf.errors || []).map(e => "- " + e.message).join("\n");
         showStatus("Chặn cài đặt do phát hiện lỗi/xung đột:\n" + msg, true);

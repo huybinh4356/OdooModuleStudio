@@ -626,17 +626,20 @@ class ModuleGenHandler(BaseHTTPRequestHandler):
                     db_name = str(body.get("db_name") or "").strip()
                     db_container = str(body.get("db_container") or "").strip()
                     odoo_container = str(body.get("odoo_container") or "").strip()
+                    force_refresh = bool(body.get("force_refresh", False))
                 else:
                     spec = body
                     db_name = ""
                     db_container = ""
                     odoo_container = ""
+                    force_refresh = False
                 res = docker_ops.preflight_check_odoo_db(
                     spec,
                     get_addons_dir(),
                     db_name=db_name,
                     db_container=db_container,
                     odoo_container=odoo_container,
+                    force_refresh=force_refresh,
                 )
                 self._send_json(HTTPStatus.OK, res)
             except Exception as exc:
