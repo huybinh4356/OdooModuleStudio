@@ -58,11 +58,27 @@ Công cụ thiết kế, sinh code, kiểm tra xung đột và triển khai modu
 python test_generator.py
 ```
 
+## Hiệu năng & Stress-test đo thực tế
+*Môi trường đo: Windows cục bộ (Chrome headless CDP + Python 3.11) & Docker `odoo:18.0` / `postgres:15`.*
+
+| Hạng mục đo thực tế | Kết quả | Trạng thái |
+|---|---:|---|
+| Sinh code `generator.py` — `40 model × 20 field` (`800` field, `127` file) | `71.9 ms` (`4.0` validate + `67.9` gen) | Verified live |
+| Live HTTP `POST /api/preview` / `download-zip` (`20m × 15f`, `300` field) | `61.5 ms` / `68.3 ms` (`49.7 KB`) | Verified live |
+| Live HTTP `POST /api/preview` / `download-zip` (`40m × 20f`, `800` field) | `112.9 ms` / `101.7 ms` (`98.7 KB`) | Verified live |
+| Live `POST /api/preflight` (`project_milestone`, 3m) | `1,014 ms` cold / `112.7 ms` cached | Verified live |
+| Live `POST /api/preflight` (`heavy`, `20m × 15f`) | `750 ms` cold / `113.0 ms` cached | Verified live |
+| Chrome DOM render (`10m × 15f` / `25m × 15f` / `40m × 15f`) | `applySpec`: `59.4` / `121.1` / `185.8 ms` (`addField`: `45.2` / `150.6` / `225.9 ms`; `9,875` / `23,795` / `37,715` nodes) | Verified live |
+| Dashboard ORM trên **10,004 dòng** `project_ms.milestone` (đã rollback) | `0.9–5.4 ms` / truy vấn (`~14.3 ms` tổng 6 RPC) | Verified live |
+| **2 request `deploy` đồng thời** lên `odoo18_demo` | `#1: 200 OK (7,936 ms)`, `#2: 200 OK (16,355 ms)`, **`0` lỗi `SerializationFailure`** | Verified live |
+
 ## Hạn chế hiện tại (Known Limitations)
-- **Odoo 16.0 tạm khóa**: chỉ hỗ trợ và đã kiểm thử thực tế trên **Odoo 18.0**; chọn/nạp `16.0` sẽ bị chặn ở `validate_spec()` và tự chuyển sang `18.0` trên UI vì chưa có container `odoo:16.0` để xác minh.
-- **Hiệu năng UI khi module rất lớn**: tầng sinh code (`generator.py`) xử lý 40 model × 20 field trong ~68 ms, nhưng giao diện web (`index.html`) dựng lại toàn bộ DOM mỗi lần thêm/xóa field — nên giữ mỗi module gọn (thường 2–10 model) để thao tác mượt.
-- **Chế độ LAN (`Start_LAN.bat`)**: đã bảo vệ bằng token (`?token=...`) và kiểm tra CSRF `Origin`, nhưng vẫn chạy HTTP thường (chưa HTTPS) — không nên dùng trên Wi-Fi công cộng không tin cậy.
-- **Bản `.exe`**: không đẩy kèm trong repo (`dist/` nằm trong `.gitignore`); tự build bằng `build_exe.bat`.
+- **Odoo 16.0 tạm khóa (`Locked / Not tested`)**: chỉ hỗ trợ và đã kiểm thử thực tế trên **Odoo 18.0**; chọn/nạp `16.0` sẽ bị chặn ở `validate_spec()` (HTTP `400`) và tự chuyển sang `18.0` trên UI vì chưa có container `odoo:16.0` để xác minh.
+- **Adapter Chart.js v2 (`adaptConfigForChartV2`)**: mới kiểm tra cú pháp qua `node --check`, **chưa chạy thực tế trên Chart.js v2.x**.
+- **Fallback SQL dọn cưỡng bức (`_sql_force_cleanup_module`)**: mới **unit-tested only** (chưa ép lỗi `odoo shell` để test thật đường SQL fallback trên DB có đủ metadata Tier 2/3).
+- **Hiệu năng UI ở module cực lớn**: DOM JS thuần (`applySpec` / `addField`) đạt `185.8–225.9 ms` ở `40m × 15f` (`37,715` nodes, `~2.2 MB` HTML) trên Chrome headless, chưa tính thời gian vẽ layout/paint của trình duyệt thật và gõ phím liên tục trên máy cấu hình thấp — vẫn nên giữ mỗi module gọn (2–15 model).
+- **Chế độ LAN (`Start_LAN.bat`)**: đã bảo vệ bằng token (`?token=...`) và kiểm tra CSRF `Origin`, nhưng vẫn chạy **HTTP thường (chưa HTTPS)** — không dùng trên Wi-Fi công cộng không tin cậy.
+- **Bản `.exe`**: không đẩy kèm trong repo (`dist/` nằm trong `.gitignore`); tự build bằng `build_exe.bat` (chưa tải lên GitHub Releases).
 
 ## Tự dò `addons/`, Kho riêng (Vault) & Đóng gói đa thiết bị
 - Tự động dò bind-mount Docker (kể cả đường dẫn WSL2 `/run/desktop/mnt/host/c/...` trên Windows).
