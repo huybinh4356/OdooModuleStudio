@@ -1,0 +1,12 @@
+services:
+  module-generator:
+    build: .
+    container_name: odoo-module-generator
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      ODOO_ADDONS_DIR: /output/addons
+    volumes:
+      - ./generated_addons:/output/addons
+      - ./module_gen_data.db:/app/module_gen_data.db
