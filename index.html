@@ -177,6 +177,10 @@
       outline: 2px solid rgba(113, 75, 103, 0.18);
       border-color: var(--primary);
     }
+    input::placeholder, textarea::placeholder {
+      color: #adb5bd;
+      opacity: 1;
+    }
     textarea { resize: vertical; min-height: 48px; }
     details.odoo-drawer {
       margin-top: 10px;
@@ -2908,7 +2912,7 @@
       const chRows = dashboardState.charts.map((c, i) => `
         <tr>
           <td><input type="text" value="${escapeHtml(c.title || "")}" oninput="dashboardState.charts[${i}].title=this.value; scheduleBackup();" /></td>
-          <td><select onchange="dashboardState.charts[${i}].type=this.value; renderDashboardPanel(); scheduleBackup();">${DASH_CHART_TYPES.map(([v, l]) => `<option value="${v}" ${(c.type || "bar") === v ? "selected" : ""}>${l}</option>`).join("")}</select></td>
+          <td><select onchange="dashboardState.charts[${i}].type=this.value; if(this.value==='scatter'){dashboardState.charts[${i}].x_field=dashboardState.charts[${i}].group_by||''; dashboardState.charts[${i}].y_field=dashboardState.charts[${i}].measure_field||'';} renderDashboardPanel(); scheduleBackup();">${DASH_CHART_TYPES.map(([v, l]) => `<option value="${v}" ${(c.type || "bar") === v ? "selected" : ""}>${l}</option>`).join("")}</select></td>
           <td><select onchange="dashboardState.charts[${i}].model=this.value; dashboardState.charts[${i}].group_by=''; dashboardState.charts[${i}].col_field=''; dashboardState.charts[${i}].measure_field=''; dashboardState.charts[${i}].measure_field_2=''; renderDashboardPanel(); scheduleBackup();">${modelOpts(c.model)}</select></td>
           <td><select onchange="dashboardState.charts[${i}].group_by=this.value; if(dashboardState.charts[${i}].type==='scatter') dashboardState.charts[${i}].x_field=this.value; scheduleBackup();">${_modelFieldOptions(c.model, c.group_by || c.x_field, c.type === "scatter" ? numTypes : null, c.type === "scatter" ? "(X số)" : "(Nhóm)")}</select></td>
           <td>${c.type === "stacked_bar"
@@ -2917,13 +2921,14 @@
           <td><select onchange="dashboardState.charts[${i}].measure_field=this.value; if(dashboardState.charts[${i}].type==='scatter') dashboardState.charts[${i}].y_field=this.value; dashboardState.charts[${i}].aggregate=this.value ? (dashboardState.charts[${i}].aggregate==='count'?'sum':dashboardState.charts[${i}].aggregate) : 'count'; scheduleBackup();">${_modelFieldOptions(c.model, c.measure_field || c.y_field, numTypes, c.type === "scatter" ? "(Y số)" : "(Đếm count)")}</select></td>
           <td>${c.type === "mixed"
             ? `<select onchange="dashboardState.charts[${i}].measure_field_2=this.value; scheduleBackup();">${_modelFieldOptions(c.model, c.measure_field_2, numTypes, "(Đường Y2)")}</select>`
-            : `<select onchange="dashboardState.charts[${i}].col_span=Number(this.value); scheduleBackup();"><option value="6" ${String(c.col_span || 6) !== "12" ? "selected" : ""}>1/2 dòng</option><option value="12" ${String(c.col_span) === "12" ? "selected" : ""}>Toàn dòng</option></select>`}</td>
+            : `<span class="helper-text">—</span>`}</td>
+          <td><select onchange="dashboardState.charts[${i}].col_span=Number(this.value); scheduleBackup();"><option value="6" ${String(c.col_span || 6) !== "12" ? "selected" : ""}>1/2 dòng</option><option value="12" ${String(c.col_span) === "12" ? "selected" : ""}>Toàn dòng</option></select></td>
           <td><button type="button" class="btn btn-danger btn-sm" onclick="removeDashChart(${i})">Xóa</button></td>
         </tr>
       `).join("");
       chWrap.innerHTML = `
-        <div class="sub-header"><h3>Biểu đồ Chart.js v4 (${dashboardState.charts.length} — đủ 11 kiểu)</h3><button type="button" class="btn btn-light btn-sm" onclick="addDashChart()">+ Thêm Biểu đồ</button></div>
-        ${dashboardState.charts.length ? `<div class="table-wrap"><table><thead><tr><th>Tiêu đề</th><th>Kiểu (11 loại)</th><th>Model</th><th>Trục nhóm / X</th><th>Nhóm phụ / Interval</th><th>Đo lường / Y</th><th>Y2 / Độ rộng</th><th></th></tr></thead><tbody>${chRows}</tbody></table></div>` : '<p class="helper-text" style="margin:0;">Chưa có biểu đồ nào.</p>'}
+        <div class="sub-header"><h3>Biểu đồ Chart.js (${dashboardState.charts.length} — đủ 11 kiểu)</h3><button type="button" class="btn btn-light btn-sm" onclick="addDashChart()">+ Thêm Biểu đồ</button></div>
+        ${dashboardState.charts.length ? `<div class="table-wrap"><table><thead><tr><th>Tiêu đề</th><th>Kiểu (11 loại)</th><th>Model</th><th>Trục nhóm / X</th><th>Nhóm phụ / Interval</th><th>Đo lường / Y</th><th>Đường Y2</th><th>Độ rộng</th><th></th></tr></thead><tbody>${chRows}</tbody></table></div>` : '<p class="helper-text" style="margin:0;">Chưa có biểu đồ nào.</p>'}
       `;
 
       const tl = dashboardState.timeline;

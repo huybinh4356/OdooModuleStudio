@@ -5,8 +5,11 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 import zipfile
 
+_DEPLOY_LOCK = threading.Lock()
 SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 WEB_PORT_RE = re.compile(r"(?:0\.0\.0\.0|127\.0\.0\.1|\[::\]|::):(\d+)->8069/tcp")
 WSL_MOUNT_RE = re.compile(r"^/run/desktop/mnt/host/([a-zA-Z])(?:/(.*))?$")
@@ -193,41 +196,53 @@ def deploy_module_to_odoo(
     if not _is_safe_identifier(container_name):
         return False, "Không tìm thấy container Odoo đang chạy. Hãy chọn container hoặc mở Docker Desktop."
 
-    # Defensive sweep: remove any stale base.module_* xmlids whose ir_module_module row was deleted earlier
-    db_container = get_docker_status().get("default_db_container", "")
-    if _is_safe_identifier(db_container):
-        _sweep_orphan_module_xmlids(db_container, db_name)
+    # Acquire process-wide deploy lock so concurrent installs/upgrades/cleans never collide on ir_module_module
+    with _DEPLOY_LOCK:
+        # Defensive sweep: remove any stale base.module_* xmlids whose ir_module_module row was deleted earlier
+        db_container = get_docker_status().get("default_db_container", "")
+        if _is_safe_identifier(db_container):
+            _sweep_orphan_module_xmlids(db_container, db_name)
 
-    env = inspect_container_env(container_name)
-    flag = "-i" if mode == "install" else "-u"
+        env = inspect_container_env(container_name)
+        flag = "-i" if mode == "install" else "-u"
 
-    cmd = ["docker", "exec", container_name, "odoo"]
-    conf_rc, _ = _run(["docker", "exec", container_name, "test", "-f", "/etc/odoo/odoo.conf"], timeout=4)
-    if conf_rc == 0:
-        cmd.extend(["-c", "/etc/odoo/odoo.conf"])
+        cmd = ["docker", "exec", container_name, "odoo"]
+        conf_rc, _ = _run(["docker", "exec", container_name, "test", "-f", "/etc/odoo/odoo.conf"], timeout=4)
+        if conf_rc == 0:
+            cmd.extend(["-c", "/etc/odoo/odoo.conf"])
 
-    if env.get("HOST"):
-        cmd.append(f"--db_host={env['HOST']}")
-    if env.get("PORT"):
-        cmd.append(f"--db_port={env['PORT']}")
-    if env.get("USER"):
-        cmd.append(f"--db_user={env['USER']}")
-    if env.get("PASSWORD"):
-        cmd.append(f"--db_password={env['PASSWORD']}")
+        if env.get("HOST"):
+            cmd.append(f"--db_host={env['HOST']}")
+        if env.get("PORT"):
+            cmd.append(f"--db_port={env['PORT']}")
+        if env.get("USER"):
+            cmd.append(f"--db_user={env['USER']}")
+        if env.get("PASSWORD"):
+            cmd.append(f"--db_password={env['PASSWORD']}")
 
-    cmd.extend(["-d", db_name, flag, module_name, "--stop-after-init"])
+        cmd.extend(["-d", db_name, flag, module_name, "--no-http", "--max-cron-threads=0", "--stop-after-init"])
 
-    rc, out = _run(cmd, timeout=90)
-    if rc != 0:
-        return False, out
+        rc, out = 1, ""
+        backoffs = (1.5, 3.0)
+        for attempt in range(3):
+            rc, out = _run(cmd, timeout=90)
+            if rc == 0:
+                break
+            is_serialization = (
+                "could not serialize access due to concurrent update" in out
+                or "SerializationFailure" in out
+            )
+            if not is_serialization or attempt >= len(backoffs):
+                return False, out
+            time.sleep(backoffs[attempt])
 
-    r_rc, r_out = _run(["docker", "restart", container_name], timeout=25)
-    if r_rc != 0:
-        return False, f"Đã {mode} module nhưng lỗi restart '{container_name}':\n{r_out}"
-    return (
-        True,
-        f"Đã {mode} module '{module_name}' trên DB '{db_name}' (container '{container_name}') và khởi động lại thành công!\n\n{out[-1200:]}",
-    )
+        r_rc, r_out = _run(["docker", "restart", container_name], timeout=25)
+        if r_rc != 0:
+            return False, f"Đã {mode} module nhưng lỗi restart '{container_name}':\n{r_out}"
+        return (
+            True,
+            f"Đã {mode} module '{module_name}' trên DB '{db_name}' (container '{container_name}') và khởi động lại thành công!\n\n{out[-1200:]}",
+        )
 
 
 def _read_manifest_meta(manifest_path: str) -> tuple[str, str]:
@@ -825,8 +840,15 @@ def _sql_force_cleanup_module(db_container: str, db_name: str, mod_name: str, ow
         "BEGIN;",
         f"DELETE FROM ir_ui_menu WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.ui.menu');",
         f"DELETE FROM ir_ui_view WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.ui.view');",
+        f"DELETE FROM ir_cron WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.cron') OR ir_actions_server_id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.actions.server');",
+        f"DELETE FROM ir_act_server WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.actions.server');",
+        f"DELETE FROM ir_act_client WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.actions.client');",
         f"DELETE FROM ir_act_window WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.actions.act_window');",
         f"DELETE FROM ir_act_report_xml WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.actions.report');",
+        f"DELETE FROM ir_sequence WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.sequence');",
+        f"DELETE FROM ir_rule WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.rule');",
+        f"DELETE FROM res_groups WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'res.groups');",
+        f"DELETE FROM ir_module_category WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.module.category');",
         f"DELETE FROM ir_model_access WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.model.access');",
         f"DELETE FROM ir_model_constraint WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.model.constraint');",
         f"DELETE FROM ir_model_fields_selection WHERE id IN (SELECT res_id FROM ir_model_data WHERE module = {lit} AND model = 'ir.model.fields.selection');",
@@ -888,113 +910,114 @@ def clean_old_modules(
         target_tables = [str(t).strip() for t in (drop_orphan_tables or []) if str(t).strip()]
 
     db_reachable = bool(clean_db and state["docker_running"] and d_c and resolved_db)
-    if db_reachable:
-        for mod in target_mods:
-            lit = _sql_lit(mod)
-            owned_tables: list[str] = []
-            ot_ok, ot_out = _run_psql(
-                d_c,
-                resolved_db,
-                "SELECT REPLACE(m.model, '.', '_') FROM ir_model m "
-                "JOIN ir_model_data d ON d.res_id = m.id AND d.model = 'ir.model' "
-                f"WHERE d.module = {lit};",
-            )
-            if ot_ok and ot_out:
-                owned_tables = [t.strip() for t in ot_out.splitlines() if t.strip() and VALID_PG_IDENT_RE.match(t.strip())]
+    with _DEPLOY_LOCK:
+        if db_reachable:
+            for mod in target_mods:
+                lit = _sql_lit(mod)
+                owned_tables: list[str] = []
+                ot_ok, ot_out = _run_psql(
+                    d_c,
+                    resolved_db,
+                    "SELECT REPLACE(m.model, '.', '_') FROM ir_model m "
+                    "JOIN ir_model_data d ON d.res_id = m.id AND d.model = 'ir.model' "
+                    f"WHERE d.module = {lit};",
+                )
+                if ot_ok and ot_out:
+                    owned_tables = [t.strip() for t in ot_out.splitlines() if t.strip() and VALID_PG_IDENT_RE.match(t.strip())]
 
-            st_ok, st_out = _run_psql(
-                d_c,
-                resolved_db,
-                f"SELECT state FROM ir_module_module WHERE name = {lit} LIMIT 1;",
-            )
-            cur_state = st_out.strip() if st_ok else ""
-
-            if cur_state in ("installed", "to upgrade", "to remove"):
-                shell_ok = _try_odoo_shell_uninstall(o_c, resolved_db, mod) if o_c else False
-                chk_ok, chk_out = _run_psql(
+                st_ok, st_out = _run_psql(
                     d_c,
                     resolved_db,
                     f"SELECT state FROM ir_module_module WHERE name = {lit} LIMIT 1;",
                 )
-                after_state = chk_out.strip() if chk_ok else ""
-                if (not shell_ok) or after_state in ("installed", "to upgrade", "to remove"):
-                    fc_ok, fc_out = _sql_force_cleanup_module(d_c, resolved_db, mod, owned_tables)
-                    if not fc_ok:
-                        warnings.append(f"Lỗi dọn SQL module '{mod}': {fc_out}")
+                cur_state = st_out.strip() if st_ok else ""
+
+                if cur_state in ("installed", "to upgrade", "to remove"):
+                    shell_ok = _try_odoo_shell_uninstall(o_c, resolved_db, mod) if o_c else False
+                    chk_ok, chk_out = _run_psql(
+                        d_c,
+                        resolved_db,
+                        f"SELECT state FROM ir_module_module WHERE name = {lit} LIMIT 1;",
+                    )
+                    after_state = chk_out.strip() if chk_ok else ""
+                    if (not shell_ok) or after_state in ("installed", "to upgrade", "to remove"):
+                        fc_ok, fc_out = _sql_force_cleanup_module(d_c, resolved_db, mod, owned_tables)
+                        if not fc_ok:
+                            warnings.append(f"Lỗi dọn SQL module '{mod}': {fc_out}")
+                            continue
+                        warnings.append(f"Đã dọn SQL cưỡng bức module '{mod}' (không gỡ được bằng odoo shell).")
+                    uninstalled_db.append(mod)
+
+                for tbl in owned_tables:
+                    if not VALID_PG_IDENT_RE.match(tbl):
                         continue
-                    warnings.append(f"Đã dọn SQL cưỡng bức module '{mod}' (không gỡ được bằng odoo shell).")
-                uninstalled_db.append(mod)
+                    exists_ok, exists_out = _run_psql(
+                        d_c,
+                        resolved_db,
+                        "SELECT 1 FROM ir_model WHERE REPLACE(model, '.', '_') = " + _sql_lit(tbl) + " LIMIT 1;",
+                    )
+                    if exists_ok and not exists_out.strip():
+                        d_ok, _ = _run_psql(d_c, resolved_db, f'DROP TABLE IF EXISTS "{tbl}" CASCADE;')
+                        if d_ok and tbl not in dropped_tables:
+                            dropped_tables.append(tbl)
 
-            for tbl in owned_tables:
-                if not VALID_PG_IDENT_RE.match(tbl):
+                if cur_state or owned_tables:
+                    del_ok, del_out = _run_psql(
+                        d_c,
+                        resolved_db,
+                        f"DELETE FROM ir_model_data WHERE module = {lit}; "
+                        f"DELETE FROM ir_model_data WHERE module = 'base' AND model = 'ir.module.module' AND name = {_sql_lit('module_' + mod)}; "
+                        f"DELETE FROM ir_module_module WHERE name = {lit} AND state = 'uninstalled';",
+                    )
+                    if del_ok:
+                        removed_db_records.append(mod)
+                    else:
+                        warnings.append(f"Không thể xóa metadata DB của '{mod}': {del_out}")
+
+            for tbl in target_tables:
+                if _is_protected_table(tbl):
+                    warnings.append(f"Từ chối xóa bảng được bảo vệ: '{tbl}'.")
                     continue
-                exists_ok, exists_out = _run_psql(
+                chk_ok, chk_out = _run_psql(
                     d_c,
                     resolved_db,
-                    "SELECT 1 FROM ir_model WHERE REPLACE(model, '.', '_') = " + _sql_lit(tbl) + " LIMIT 1;",
+                    "SELECT 1 FROM ir_model WHERE REPLACE(model, '.', '_') = " + _sql_lit(tbl)
+                    + " UNION ALL SELECT 1 FROM ir_model_fields WHERE relation_table = " + _sql_lit(tbl) + " LIMIT 1;",
                 )
-                if exists_ok and not exists_out.strip():
-                    d_ok, _ = _run_psql(d_c, resolved_db, f'DROP TABLE IF EXISTS "{tbl}" CASCADE;')
-                    if d_ok and tbl not in dropped_tables:
+                if chk_ok and chk_out.strip():
+                    warnings.append(f"Bỏ qua bảng '{tbl}' vì vẫn đang được ir_model sử dụng.")
+                    continue
+                dr_ok, dr_out = _run_psql(d_c, resolved_db, f'DROP TABLE IF EXISTS "{tbl}" CASCADE;')
+                if dr_ok:
+                    if tbl not in dropped_tables:
                         dropped_tables.append(tbl)
-
-            if cur_state or owned_tables:
-                del_ok, del_out = _run_psql(
-                    d_c,
-                    resolved_db,
-                    f"DELETE FROM ir_model_data WHERE module = {lit}; "
-                    f"DELETE FROM ir_model_data WHERE module = 'base' AND model = 'ir.module.module' AND name = {_sql_lit('module_' + mod)}; "
-                    f"DELETE FROM ir_module_module WHERE name = {lit} AND state = 'uninstalled';",
-                )
-                if del_ok:
-                    removed_db_records.append(mod)
                 else:
-                    warnings.append(f"Không thể xóa metadata DB của '{mod}': {del_out}")
+                    warnings.append(f"Lỗi xóa bảng '{tbl}': {dr_out}")
 
-        for tbl in target_tables:
-            if _is_protected_table(tbl):
-                warnings.append(f"Từ chối xóa bảng được bảo vệ: '{tbl}'.")
-                continue
-            chk_ok, chk_out = _run_psql(
-                d_c,
-                resolved_db,
-                "SELECT 1 FROM ir_model WHERE REPLACE(model, '.', '_') = " + _sql_lit(tbl)
-                + " UNION ALL SELECT 1 FROM ir_model_fields WHERE relation_table = " + _sql_lit(tbl) + " LIMIT 1;",
-            )
-            if chk_ok and chk_out.strip():
-                warnings.append(f"Bỏ qua bảng '{tbl}' vì vẫn đang được ir_model sử dụng.")
-                continue
-            dr_ok, dr_out = _run_psql(d_c, resolved_db, f'DROP TABLE IF EXISTS "{tbl}" CASCADE;')
-            if dr_ok:
-                if tbl not in dropped_tables:
-                    dropped_tables.append(tbl)
-            else:
-                warnings.append(f"Lỗi xóa bảng '{tbl}': {dr_out}")
+            sw_ok, sw_out = _sweep_orphan_module_xmlids(d_c, resolved_db)
+            if not sw_ok:
+                warnings.append(f"Không thể dọn xmlid module mồ côi: {sw_out}")
 
-        sw_ok, sw_out = _sweep_orphan_module_xmlids(d_c, resolved_db)
-        if not sw_ok:
-            warnings.append(f"Không thể dọn xmlid module mồ côi: {sw_out}")
+        if clean_disk and addons_dir:
+            abs_addons = os.path.abspath(addons_dir)
+            for mod in target_mods:
+                target = os.path.abspath(os.path.join(abs_addons, os.path.basename(mod)))
+                if os.path.dirname(target) != abs_addons:
+                    warnings.append(f"Bỏ qua đường dẫn không an toàn: '{mod}'.")
+                    continue
+                if os.path.isdir(target):
+                    try:
+                        shutil.rmtree(target)
+                        removed_disk.append(mod)
+                    except Exception as exc:
+                        warnings.append(f"Không xóa được thư mục '{target}': {exc}")
 
-    if clean_disk and addons_dir:
-        abs_addons = os.path.abspath(addons_dir)
-        for mod in target_mods:
-            target = os.path.abspath(os.path.join(abs_addons, os.path.basename(mod)))
-            if os.path.dirname(target) != abs_addons:
-                warnings.append(f"Bỏ qua đường dẫn không an toàn: '{mod}'.")
-                continue
-            if os.path.isdir(target):
-                try:
-                    shutil.rmtree(target)
-                    removed_disk.append(mod)
-                except Exception as exc:
-                    warnings.append(f"Không xóa được thư mục '{target}': {exc}")
-
-    restarted = False
-    if (uninstalled_db or removed_db_records or dropped_tables) and o_c and _is_safe_identifier(o_c):
-        r_rc, r_out = _run(["docker", "restart", o_c], timeout=30)
-        restarted = r_rc == 0
-        if not restarted:
-            warnings.append(f"Đã dọn DB nhưng lỗi restart '{o_c}': {r_out}")
+        restarted = False
+        if (uninstalled_db or removed_db_records or dropped_tables) and o_c and _is_safe_identifier(o_c):
+            r_rc, r_out = _run(["docker", "restart", o_c], timeout=30)
+            restarted = r_rc == 0
+            if not restarted:
+                warnings.append(f"Đã dọn DB nhưng lỗi restart '{o_c}': {r_out}")
 
     summary_parts = []
     if removed_disk:

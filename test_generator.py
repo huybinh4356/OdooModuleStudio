@@ -1658,6 +1658,152 @@ class TestTier3Dashboard(unittest.TestCase):
         for ct in generator.VALID_DASHBOARD_CHART_TYPES:
             self.assertIn(f'"{ct}"', html, ct)
 
+    def test_dashboard_js_has_chart_v2_adapter_for_odoo16_and_18(self):
+        import shutil
+
+        node_bin = shutil.which("node")
+        for target in ("18.0", "16.0"):
+            spec = presets.get_preset("project_milestone")
+            spec["odoo_target"] = target
+            spec["version"] = f"{target}.1.0.0"
+            files = generator.generate_module_files(spec)
+            djs = files["static/src/dashboard/dashboard.js"].decode("utf-8")
+            self.assertIn("adaptConfigForChartV2(ChartLib, config)", djs)
+            self.assertIn('config.type = "horizontalBar"', djs)
+            self.assertIn("outOpts.cutoutPercentage", djs)
+            if node_bin:
+                with tempfile.NamedTemporaryFile(mode="w", suffix=".mjs", encoding="utf-8", delete=False) as tf:
+                    tf.write(djs)
+                    tmp_path = tf.name
+                try:
+                    p = subprocess.run([node_bin, "--check", tmp_path], capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 0, f"{target}: {p.stderr}")
+                finally:
+                    os.remove(tmp_path)
+
+
+class TestHardeningAuditFixes(unittest.TestCase):
+    def test_deploy_passes_no_http_max_cron_and_retries_serialization(self):
+        calls = []
+
+        def fake_run(cmd, timeout=30):
+            calls.append(cmd)
+            if "test" in cmd:
+                return 0, ""
+            if "restart" in cmd:
+                return 0, "restarted"
+            # Fail first install attempt with SerializationFailure, succeed on retry
+            odoo_attempts = [c for c in calls if "odoo" in c]
+            if len(odoo_attempts) == 1:
+                return 1, "psycopg2.errors.SerializationFailure: could not serialize access due to concurrent update"
+            return 0, "Modules loaded."
+
+        with mock.patch.object(docker_ops, "_run", side_effect=fake_run), \
+             mock.patch.object(docker_ops, "get_docker_status", return_value={"docker_running": True, "default_odoo_container": "odoo18-app", "default_db_container": ""}), \
+             mock.patch.object(docker_ops, "inspect_container_env", return_value={}), \
+             mock.patch.object(docker_ops.time, "sleep"):
+            ok, out = docker_ops.deploy_module_to_odoo("project_ms", "odoo18_demo", "upgrade", container_name="odoo18-app")
+
+        self.assertTrue(ok, out)
+        odoo_cmds = [c for c in calls if "odoo" in c]
+        self.assertEqual(len(odoo_cmds), 2)
+        for cmd in odoo_cmds:
+            self.assertIn("--no-http", cmd)
+            self.assertIn("--max-cron-threads=0", cmd)
+
+    def test_sql_force_cleanup_deletes_tier2_and_tier3_metadata(self):
+        captured = []
+
+        def fake_psql(db_container, db_name, sql, timeout=12):
+            captured.append(sql)
+            return True, ""
+
+        with mock.patch.object(docker_ops, "_run_psql", side_effect=fake_psql):
+            ok, _ = docker_ops._sql_force_cleanup_module("odoo18-db", "odoo18_demo", "project_ms", ["project_ms_project"])
+        self.assertTrue(ok)
+        joined = " ".join(captured)
+        for tbl in ("ir_cron", "ir_act_server", "ir_act_client", "ir_sequence", "ir_rule", "res_groups", "ir_module_category"):
+            self.assertIn(f"DELETE FROM {tbl}", joined, tbl)
+
+    def test_server_csrf_lan_token_and_body_size_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            port = 18981
+            tok = "test_lan_secret_123"
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(BASE_DIR, "server.py"), "--no-browser", "--port", str(port), "--addons-dir", tmp, "--token", tok],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+            )
+            base = f"http://127.0.0.1:{port}"
+            try:
+                ready = False
+                for _ in range(30):
+                    try:
+                        with urllib.request.urlopen(base + "/api/health", timeout=1) as r:
+                            if r.status == 200:
+                                ready = True
+                                break
+                    except Exception:
+                        time.sleep(0.15)
+                self.assertTrue(ready)
+
+                # 1. GET /api/presets without token -> 401
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(base + "/api/presets", timeout=3)
+                self.assertEqual(ctx.exception.code, 401)
+                ctx.exception.close()
+
+                # 2. GET /api/presets with valid X-OMS-Token -> 200
+                req_ok = urllib.request.Request(base + "/api/presets", headers={"X-OMS-Token": tok})
+                with urllib.request.urlopen(req_ok, timeout=3) as r:
+                    self.assertEqual(r.status, 200)
+
+                # 3. POST with spoofed cross-origin -> 403
+                req_csrf = urllib.request.Request(
+                    base + "/api/preview",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "Origin": "https://evil.example", "X-OMS-Token": tok},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_csrf, timeout=3)
+                self.assertEqual(ctx.exception.code, 403)
+                ctx.exception.close()
+
+                # 4. POST with oversized Content-Length -> 413
+                import http.client
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.putrequest("POST", "/api/preview")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("X-OMS-Token", tok)
+                conn.putheader("Content-Length", str(server.MAX_BODY_BYTES + 10))
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 413)
+            finally:
+                try:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            base + "/api/shutdown",
+                            data=b"{}",
+                            headers={"Content-Type": "application/json", "X-OMS-Token": tok},
+                        ),
+                        timeout=2,
+                    ).read()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.terminate()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

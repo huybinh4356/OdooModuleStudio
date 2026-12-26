@@ -3449,7 +3449,60 @@ export class {cls_name} extends Component {{
             }}
             config = {{ type: chartJsType, data: {{ labels, datasets: [ds] }}, options: opts }};
         }}
+        config = this.adaptConfigForChartV2(ChartLib, config);
         this.chartInstances[idx] = new ChartLib(canvas, config);
+    }}
+
+    adaptConfigForChartV2(ChartLib, config) {{
+        const verStr = String((ChartLib && ChartLib.version) || "4.0.0");
+        const major = parseInt(verStr.split(".")[0], 10);
+        if (!major || major >= 3) return config;
+        const opts = config.options || {{}};
+        const outOpts = {{ ...opts }};
+        if (config.type === "bar" && outOpts.indexAxis === "y") {{
+            config.type = "horizontalBar";
+            delete outOpts.indexAxis;
+        }}
+        if (outOpts.plugins) {{
+            if (outOpts.plugins.legend) outOpts.legend = outOpts.plugins.legend;
+            if (outOpts.plugins.tooltip && outOpts.plugins.tooltip.callbacks && outOpts.plugins.tooltip.callbacks.label) {{
+                const v4Cb = outOpts.plugins.tooltip.callbacks.label;
+                outOpts.tooltips = {{
+                    callbacks: {{
+                        label: (item, data) => {{
+                            const ds = (data.datasets || [])[item.datasetIndex] || {{}};
+                            const raw = (ds.data || [])[item.index] || item;
+                            return v4Cb({{ raw }});
+                        }},
+                    }},
+                }};
+            }}
+            delete outOpts.plugins;
+        }}
+        if (outOpts.cutout) {{
+            outOpts.cutoutPercentage = parseInt(String(outOpts.cutout), 10) || 58;
+            delete outOpts.cutout;
+        }}
+        if (outOpts.scales) {{
+            const xAxes = [];
+            const yAxes = [];
+            Object.entries(outOpts.scales).forEach(([k, sc]) => {{
+                const axis = {{}};
+                if (k !== "x" && k !== "y") axis.id = k;
+                if (sc.stacked) axis.stacked = true;
+                if (sc.position) axis.position = sc.position;
+                if (sc.beginAtZero) axis.ticks = {{ beginAtZero: true }};
+                if (sc.title && sc.title.display) axis.scaleLabel = {{ display: true, labelString: sc.title.text }};
+                if (sc.grid && sc.grid.drawOnChartArea === false) axis.gridLines = {{ drawOnChartArea: false }};
+                if (k.startsWith("x")) xAxes.push(axis);
+                else yAxes.push(axis);
+            }});
+            outOpts.scales = {{}};
+            if (xAxes.length) outOpts.scales.xAxes = xAxes;
+            if (yAxes.length) outOpts.scales.yAxes = yAxes;
+        }}
+        config.options = outOpts;
+        return config;
     }}
 
     onChangeChartType(idx, ev) {{

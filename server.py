@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import secrets
 import socket
 import sys
 import threading
@@ -15,6 +16,7 @@ import webbrowser
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -41,6 +43,12 @@ LOG_PATH = os.path.join(DATA_DIR, "server.log")
 BACKUPS_DIR = os.path.join(DATA_DIR, "backups")
 _CLI_ADDONS_OVERRIDE: str | None = None
 _LOG_HANDLE = None
+_ACCESS_TOKEN: str = ""
+MAX_BODY_BYTES = 10 * 1024 * 1024
+
+
+class _PayloadTooLargeError(Exception):
+    pass
 
 
 def _setup_logging(force_file: bool = False):
@@ -313,8 +321,50 @@ class ModuleGenHandler(BaseHTTPRequestHandler):
 
     def _read_json_body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > MAX_BODY_BYTES:
+            raise _PayloadTooLargeError(f"Payload vượt quá giới hạn cho phép ({MAX_BODY_BYTES // (1024 * 1024)} MB).")
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8")) if raw else {}
+
+    def _is_same_origin(self) -> bool:
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        if origin.lower() == "null":
+            return False
+        try:
+            o_host = (urlparse(origin).hostname or "").lower()
+            req_host_raw = (self.headers.get("Host") or "").strip()
+            r_host = (urlparse(f"http://{req_host_raw}").hostname or "").lower()
+        except Exception:
+            return False
+        if not o_host or not r_host:
+            return False
+        if o_host == r_host:
+            return True
+        loopbacks = {"127.0.0.1", "localhost", "::1"}
+        return o_host in loopbacks and r_host in loopbacks
+
+    def _is_authorized(self, qs: dict) -> bool:
+        if not _ACCESS_TOKEN:
+            return True
+        hdr_tok = (self.headers.get("X-OMS-Token") or "").strip()
+        if hdr_tok and secrets.compare_digest(hdr_tok, _ACCESS_TOKEN):
+            return True
+        q_tok = ((qs.get("token") or [""])[0]).strip()
+        if q_tok and secrets.compare_digest(q_tok, _ACCESS_TOKEN):
+            return True
+        cookie_hdr = self.headers.get("Cookie") or ""
+        if cookie_hdr:
+            try:
+                c = SimpleCookie()
+                c.load(cookie_hdr)
+                m = c.get("oms_token")
+                if m and secrets.compare_digest(m.value, _ACCESS_TOKEN):
+                    return True
+            except Exception:
+                pass
+        return False
 
     def _send_zip(self, filename_stem: str, zip_bytes: bytes):
         safe_stem = re.sub(r"[^a-zA-Z0-9_.-]+", "_", (filename_stem or "module").strip()).strip("_") or "module"
@@ -331,12 +381,30 @@ class ModuleGenHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if path in ("/", "/index.html"):
+            if _ACCESS_TOKEN and not self._is_authorized(qs):
+                msg = (
+                    "<!DOCTYPE html><html lang='vi'><head><meta charset='utf-8'><title>Yêu cầu mã truy cập LAN</title></head>"
+                    "<body style='font-family:Segoe UI,sans-serif;padding:40px;color:#212529;'>"
+                    "<h2 style='color:#714b67;'>Yêu cầu mã truy cập LAN</h2>"
+                    "<p>Server đang chạy chế độ LAN có bảo vệ bằng token. Hãy mở đúng đường dẫn kèm <code>?token=...</code> được in trên terminal của máy chủ.</p>"
+                    "</body></html>"
+                ).encode("utf-8")
+                self.send_response(HTTPStatus.UNAUTHORIZED)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
+                return
             index_path = os.path.join(RESOURCE_DIR, "index.html")
             with open(index_path, "rb") as f:
                 data = f.read()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
+            if _ACCESS_TOKEN:
+                q_tok = ((qs.get("token") or [""])[0]).strip()
+                if q_tok and secrets.compare_digest(q_tok, _ACCESS_TOKEN):
+                    self.send_header("Set-Cookie", f"oms_token={_ACCESS_TOKEN}; HttpOnly; SameSite=Strict; Path=/")
             self.end_headers()
             self.wfile.write(data)
             return
@@ -354,6 +422,10 @@ class ModuleGenHandler(BaseHTTPRequestHandler):
                     "auto_sync_addons": settings["auto_sync_addons"],
                 },
             )
+            return
+
+        if path.startswith("/api/") and not self._is_authorized(qs):
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Thiếu hoặc sai mã truy cập LAN (token)."})
             return
 
         if path == "/api/backup/list":
@@ -516,9 +588,20 @@ class ModuleGenHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if not self._is_same_origin():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Yêu cầu cross-origin bị từ chối (CSRF protection)."})
+            return
+        if not self._is_authorized(qs):
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Thiếu hoặc sai mã truy cập LAN (token)."})
+            return
 
         try:
             body = self._read_json_body()
+        except _PayloadTooLargeError as exc:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)})
+            return
         except Exception as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"JSON không hợp lệ: {exc}"})
             return
@@ -786,6 +869,13 @@ class ModuleGenHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        qs = parse_qs(parsed.query)
+        if not self._is_same_origin():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Yêu cầu cross-origin bị từ chối (CSRF protection)."})
+            return
+        if not self._is_authorized(qs):
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Thiếu hoặc sai mã truy cập LAN (token)."})
+            return
         if path.startswith("/api/templates/"):
             try:
                 tpl_id = int(path.rsplit("/", 1)[-1])
@@ -821,6 +911,7 @@ def main():
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8765)), help="Cổng bắt đầu (tự chuyển cổng nếu bận)")
     parser.add_argument("--no-browser", action="store_true", help="Không tự mở trình duyệt")
     parser.add_argument("--addons-dir", default="", help="Đường dẫn thư mục addons đích")
+    parser.add_argument("--token", default="", help="Mã truy cập tùy chọn (tự tạo khi dùng --lan)")
     parser.add_argument("--reuse-existing", action="store_true", help="Mở lại instance đang chạy nếu còn sống thay vì tạo tiến trình trùng")
     parser.add_argument("--new-instance", action="store_true", help="Luôn mở tiến trình mới, bỏ qua tự động dùng lại instance đang chạy")
     parser.add_argument("--log-file", action="store_true", help="Ghi log ra server.log (hữu ích khi chạy nền bằng pythonw)")
@@ -843,19 +934,28 @@ def main():
         _CLI_ADDONS_OVERRIDE = os.path.abspath(args.addons_dir)
 
     host = "0.0.0.0" if args.lan else args.host
+    global _ACCESS_TOKEN
+    if args.token:
+        _ACCESS_TOKEN = args.token.strip()
+    elif host == "0.0.0.0":
+        _ACCESS_TOKEN = secrets.token_urlsafe(12)
+    else:
+        _ACCESS_TOKEN = ""
+
     os.makedirs(get_addons_dir(), exist_ok=True)
     db_status = db.check_status()
 
     server, actual_port = _bind_server(host, args.port)
     _write_pid_file(actual_port)
     atexit.register(_remove_pid_file)
-    local_url = f"http://127.0.0.1:{actual_port}"
+    local_url = f"http://127.0.0.1:{actual_port}" + (f"/?token={_ACCESS_TOKEN}" if _ACCESS_TOKEN else "")
     print("=" * 56)
     print(f"Odoo Module Studio đang chạy tại: {local_url} (PID {os.getpid()})")
     if host == "0.0.0.0":
         lan_ip = _detect_lan_ip()
         if lan_ip:
-            print(f"Truy cập từ điện thoại / máy khác cùng Wi-Fi: http://{lan_ip}:{actual_port}")
+            print(f"Truy cập từ điện thoại / máy khác cùng Wi-Fi: http://{lan_ip}:{actual_port}/?token={_ACCESS_TOKEN}")
+        print(f"Mã truy cập LAN (Token): {_ACCESS_TOKEN}")
     print(f"Thư mục addons đích: {get_addons_dir()}")
     if db_status.get("connected"):
         print(f"Lưu trữ mẫu: {db_status.get('backend').upper()} ({db_status.get('dbname')}) - SẴN SÀNG")
